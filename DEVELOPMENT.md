@@ -252,7 +252,7 @@ npm unpublish @ropean/xxx@1.2.3                             # 仅 72 小时内�
     `peerDependencies` 同样生效，但这两类会影响使用者，**必须手动改成范围**（如 `^1.2.3`、`^4.0.0 || ^5.0.0`），
     否则 `pnpm check` 会报错。
 - **Node 版本**：`engines.node` 为 `>=22`，构建 target 为 `node22`；要调整时三处一起改：
-  `package.json` engines、`tsdown.config.ts` target、`ci.yml` matrix（以及 `@types/node` 主版本）。
+  `package.json` engines、`tsdown.config.ts` target、`ci.yml` 的 `node-version`（以及 `@types/node` 主版本）。
 
 ## 7. 常见定制
 
