@@ -17,6 +17,7 @@
 //   --tag=<name>     npm dist-tag (default: "latest", or the preid / "next" for prereleases)
 //   --otp=<code>     npm 2FA one-time password (otherwise you're prompted when npm asks for one)
 //   --no-smoke       skip the packed-tarball smoke test
+//   --allow-dirty    release although tracked or untracked files are uncommitted (they may end up on npm)
 //   --no-verify      pass --no-verify to git commit / push (skip git hooks)
 //   --force-bump     bump even though the current version was never finished (skip it for good)
 //   --tag-only       push the tag but not the branch (protected branches: land the release commit via a PR)
@@ -30,14 +31,16 @@
 //   3. Verify      — `pnpm run check` + smoke test of the packed tarball.
 //   4. Publish     — dry-run → confirm → publish; classifies npm errors, retries transient ones,
 //                    prompts for OTP, treats "already published" as success.
+//                    A package without its own README gets the repo-root one while it is packed (monorepo).
 //   5. Changelog   — prepend a section generated from conventional commits since the last tag.
 //   6. Git         — commit, tag, push branch + tag (never force-pushes a tag unless asked).
 
 import { execSync, spawn, spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 
 // ── Setup ───────────────────────────────────────────────────────────────────
 
@@ -57,6 +60,9 @@ const NO_VERIFY = flags['no-verify'] ? ' --no-verify' : '';
 const DIR = flags.dir || readJson('package.json')?.release?.dir || '.';
 const PKG_PATH = join(DIR, 'package.json');
 const CHANGELOG_PATH = join(DIR, 'CHANGELOG.md');
+const README_PATH = join(DIR, 'README.md');
+// Absolute: it runs with the package directory as cwd, which is not the repo root in a monorepo.
+const SMOKE_PATH = fileURLToPath(new URL('./smoke.mjs', import.meta.url));
 const PKG_NAME = readJson(PKG_PATH).name;
 // Always talk to the registry we publish to, even if a mirror (e.g. npmmirror) is configured globally.
 const REGISTRY = readJson(PKG_PATH).publishConfig?.registry ?? 'https://registry.npmjs.org/';
@@ -186,9 +192,12 @@ function dirtyFiles() {
 }
 const OWN_FILES = new Set([PKG_PATH, CHANGELOG_PATH].map((p) => p.replace(/^\.\//, '')));
 
-/** The "chore: release vX" commit in HEAD's history, if any. */
+/** The "chore: release vX" commit in HEAD's history, if any. Not a prefix match: 1.2.3 is not 1.2.3-beta.0. */
 const releaseCommit = (v) =>
-  trySh(`git log -n 1 --format=%H --fixed-strings --grep="chore: release v${v}" HEAD`) || null;
+  (trySh('git log --format="%H %s" --fixed-strings --grep="chore: release v" HEAD') ?? '')
+    .split('\n')
+    .map((l) => l.split(' '))
+    .find(([, ...subject]) => subject.slice(0, 3).join(' ') === `chore: release v${v}`)?.[0] ?? null;
 
 // ── Preflight: everything that would otherwise fail AFTER the package is on npm ─
 
@@ -210,7 +219,15 @@ function preflight() {
   }
   if (!trySh('git remote get-url origin')) fail('No "origin" remote.', 'git remote add origin <url>');
 
-  // A dirty working tree is allowed; the release commit only stages the version file and the changelog.
+  // Uncommitted files get built and published, but the tag would not contain them.
+  // Only the files this script itself touches may be dirty (that's an interrupted release).
+  const dirty = dirtyFiles().filter((f) => !OWN_FILES.has(f));
+  if (dirty.length && !flags['allow-dirty']) {
+    fail(
+      `Uncommitted changes:\n    ${dirty.join('\n    ')}`,
+      'Commit or stash them first, or pass --allow-dirty if they do not affect the package.',
+    );
+  }
 
   // Remote reachable, branch not behind, and we're allowed to push — all BEFORE publishing.
   if (trySh(`git fetch --quiet origin`) === null) {
@@ -307,7 +324,7 @@ async function publish(target, tag) {
     // The request may have reached npm even though the client saw an error — always re-check first.
     if (match.kind === 'exists' || match.kind === 'transient' || match.kind === 'unknown') {
       console.log('→ Checking whether the version made it to npm anyway …');
-      if (await waitUntilVisible(target, match.kind === 'exists' ? 60 : 15)) {
+      if (await waitUntilVisible(target, match.kind === 'exists' ? 180 : 15)) {
         console.log(`→ ${PKG_NAME}@${target} is on npm — treating the publish as successful.`);
         return;
       }
@@ -360,6 +377,14 @@ async function publish(target, tag) {
     }
     fail('npm publish failed.', 'See the npm output above. Nothing after the publish step has run; fix it and re-run.');
   }
+}
+
+/** npm only shows a README that is inside the package. Returns a function that removes the copy again. */
+function addReadme() {
+  if (existsSync(README_PATH) || !existsSync('README.md')) return () => {};
+  copyFileSync('README.md', README_PATH);
+  console.log(`→ Using the repo-root README.md for ${DIR}`);
+  return () => rmSync(README_PATH, { force: true });
 }
 
 // ── Changelog ───────────────────────────────────────────────────────────────
@@ -439,7 +464,11 @@ async function gitFinish(target) {
   const ownDirty = dirtyFiles().filter((f) => OWN_FILES.has(f));
   if (ownDirty.length) {
     run(`git add -- "${PKG_PATH}" "${CHANGELOG_PATH}"`);
-    const r = spawnSync(`git commit${NO_VERIFY} -m "chore: release v${target}"`, { shell: true, stdio: 'inherit' });
+    // With paths, so that other files that happen to be staged stay out of the release commit.
+    const r = spawnSync(`git commit${NO_VERIFY} -m "chore: release v${target}" -- "${PKG_PATH}" "${CHANGELOG_PATH}"`, {
+      shell: true,
+      stdio: 'inherit',
+    });
     if (r.status !== 0)
       fail('git commit failed (often a pre-commit / commit-msg hook).', 'Fix it, or re-run with --no-verify.');
   }
@@ -603,7 +632,8 @@ async function main() {
   if (!CI_MODE && !already && !flags['force-tag'] && remoteTagCommit(target)) {
     fail(
       `Tag v${target} is already on the remote, but the version is not on npm.`,
-      'A CI release may be running or have failed (see GitHub Actions / `pnpm release --status`).\n' +
+      'If it was published minutes ago, npm may not show it yet: wait and re-run. Otherwise a CI release may be\n' +
+        'running or have failed (see GitHub Actions / `pnpm release --status`).\n' +
         'Publish it via CI (`pnpm release --ci --retag` after fixing), or re-run with --force-tag to publish locally.',
     );
   }
@@ -617,7 +647,7 @@ async function main() {
       if (!flags['no-smoke']) {
         step = 'smoke test';
         console.log('\n→ Smoke-testing the packed tarball …');
-        runIn('node scripts/smoke.mjs --no-build');
+        runIn(`node "${SMOKE_PATH}" --no-build`);
       }
     } catch {
       fail(
@@ -635,17 +665,28 @@ async function main() {
   } else if (already) {
     console.log(`→ v${target} already on npm, skipping publish`);
   } else {
-    console.log('\n→ Dry run …');
-    const dry = await runTee(
-      `pnpm publish --no-git-checks --ignore-scripts --access public --tag ${tag} ${REG} --dry-run`,
-    );
-    if (dry.code !== 0) fail('Dry-run publish failed.', 'See output above.');
-    if (!(await confirm(`\nPublish ${PKG_NAME}@${target} to npm with dist-tag "${tag}"?`))) {
-      console.log('Aborted before publish. Re-run (no args) to resume, or `pnpm release --abort` to drop it.');
-      return;
+    const removeReadme = addReadme();
+    try {
+      console.log('\n→ Dry run …');
+      const dry = await runTee(
+        `pnpm publish --no-git-checks --ignore-scripts --access public --tag ${tag} ${REG} --dry-run`,
+      );
+      if (dry.code !== 0) fail('Dry-run publish failed.', 'See output above.');
+
+      // Shown before the point of no return, so a release from the wrong branch is noticed.
+      const changes = buildChangelogSection(target);
+      console.log(`\n${changes.trim()}`);
+      if (!changes.includes('\n- ')) console.log('⚠ No commits touch this package since the last release.');
+
+      if (!(await confirm(`\nPublish ${PKG_NAME}@${target} to npm with dist-tag "${tag}"?`))) {
+        console.log('Aborted before publish. Re-run (no args) to resume, or `pnpm release --abort` to drop it.');
+        return;
+      }
+      await publish(target, tag);
+      publishedThisRun = true;
+    } finally {
+      removeReadme();
     }
-    await publish(target, tag);
-    publishedThisRun = true;
     if (!(await waitUntilVisible(target, 30))) {
       console.log('→ (npm accepted the publish; the registry CDN has not caught up yet — that is normal)');
     }

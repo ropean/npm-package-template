@@ -32,7 +32,7 @@ src/index.ts          库入口（公开 API，导出的函数要写明返回类
 src/cli.ts            CLI 入口（可选；删掉它 + package.json 的 "bin" 就是纯库）
 src/*.test.ts         vitest 单测（不会被打包）
 tsdown.config.ts      构建：库 → ESM + CJS + .d.mts/.d.cts；CLI → ESM 单文件
-scripts/check.mjs     一键检查：lint · typecheck · format · test · build · exports
+scripts/check.mjs     一键检查：lint · typecheck · format · deps · test · build · exports
 scripts/smoke.mjs     打成 tarball → 装进临时项目 → 验证 import/require/类型/bin
 scripts/release.mjs   幂等发版：检查 → 发布 → CHANGELOG → commit → tag → push
 .github/workflows/    ci.yml（PR/推 main）· github-release.yml（GitHub Release + Packages）· publish-npm.yml（都在 Actions 里手动运行）
@@ -49,6 +49,7 @@ scripts/release.mjs   幂等发版：检查 → 发布 → CHANGELOG → commit 
 | `pnpm typecheck`      | `tsc --noEmit`                                                 |
 | `pnpm format`         | oxfmt 格式化全部文件                                           |
 | `pnpm check:exports`  | publint + are-the-types-wrong，检查 `exports`/类型声明是否正确 |
+| `pnpm check:deps`     | 检查 `dependencies`/`peerDependencies` 没有写死成精确版本      |
 | `pnpm check`          | 以上全部，逐项打印 PASS/FAIL（`--bail` 遇错即停）              |
 | `pnpm smoke`          | 模拟真实安装的冒烟测试（`--keep` 保留临时项目方便排查）        |
 | `pnpm pack:dry`       | 列出将被发布的文件清单                                         |
@@ -134,7 +135,7 @@ pnpm release prerelease --preid=rc
 发布 → 按 conventional commits 生成 CHANGELOG → commit `chore: release vX.Y.Z` → 打 tag → push 分支和 tag。
 
 常用参数：`--yes` 跳过确认、`--otp=123456` 直接传 2FA 码、`--tag=next` 指定 dist-tag、
-`--no-smoke` 跳过冒烟测试、`--no-verify` 跳过 git hooks。
+`--no-smoke` 跳过冒烟测试、`--allow-dirty` 允许有未提交的文件、`--no-verify` 跳过 git hooks。
 
 ### 5.3 发布失败怎么办
 
@@ -153,34 +154,34 @@ pnpm release --abort      # 放弃一个【尚未发布】的版本：还原 pac
 
 #### 发布之前失败（没有任何不可逆操作）
 
-| 场景                                     | 脚本行为 / 你要做的                                                                 |
-| ---------------------------------------- | ----------------------------------------------------------------------------------- |
-| 工作区有未提交改动                       | 预检拒绝。提交或 stash 后重跑                                                       |
-| 本地落后于远端分支                       | 预检拒绝（否则发布后 push 会被拒）。`git pull --rebase` 后重跑                      |
-| 没有推送权限 / git 凭据失效 / 连不上远端 | 预检用 `git push --dry-run` 和 `git fetch` 提前发现                                 |
-| 未配置 git user.name / email             | 预检拒绝（否则发布后 commit 会失败）                                                |
-| npm 未登录 / token 过期                  | 预检 `npm whoami` 拒绝。`npm login` 后重跑                                          |
-| registry 连不上（断网、代理、npm 故障）  | 预检 `npm ping` 拒绝；查询 npm 状态失败时**直接报错**，不会误判为“未发布”而重复发布 |
-| 全局配置了镜像（如 npmmirror）           | 所有 npm 查询和发布都显式指定 `publishConfig.registry`，不受全局镜像影响            |
-| 版本参数写错（`pnpm release pathc`）     | `npm version` 报错，版本号不变                                                      |
-| lint / 类型 / 测试 / 构建 / exports 失败 | 版本号已改但未提交。修代码、提交修复后无参数重跑；或 `--abort` 放弃这个版本号       |
-| 冒烟测试失败（漏文件、bin 坏了等）       | 同上                                                                                |
-| 确认提示时选了 n / 按了 Ctrl+C           | 显示“Interrupted during: …”，重跑续上或 `--abort`                                   |
-| 远端已有同名 tag，但 npm 上没有这个版本  | 拒绝发布（可能是 CI 正在发 / 发失败了 / 别人的发布）。看 `--status`，见 5.4         |
+| 场景                                     | 脚本行为 / 你要做的                                                                                              |
+| ---------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| 工作区有未提交改动                       | 预检拒绝（否则未提交的代码会进 npm 包，tag 里却没有）。提交或 stash 后重跑；确认不影响包内容可加 `--allow-dirty` |
+| 本地落后于远端分支                       | 预检拒绝（否则发布后 push 会被拒）。`git pull --rebase` 后重跑                                                   |
+| 没有推送权限 / git 凭据失效 / 连不上远端 | 预检用 `git push --dry-run` 和 `git fetch` 提前发现                                                              |
+| 未配置 git user.name / email             | 预检拒绝（否则发布后 commit 会失败）                                                                             |
+| npm 未登录 / token 过期                  | 预检 `npm whoami` 拒绝。`npm login` 后重跑                                                                       |
+| registry 连不上（断网、代理、npm 故障）  | 预检 `npm ping` 拒绝；查询 npm 状态失败时**直接报错**，不会误判为“未发布”而重复发布                              |
+| 全局配置了镜像（如 npmmirror）           | 所有 npm 查询和发布都显式指定 `publishConfig.registry`，不受全局镜像影响                                         |
+| 版本参数写错（`pnpm release pathc`）     | `npm version` 报错，版本号不变                                                                                   |
+| lint / 类型 / 测试 / 构建 / exports 失败 | 版本号已改但未提交。修代码、提交修复后无参数重跑；或 `--abort` 放弃这个版本号                                    |
+| 冒烟测试失败（漏文件、bin 坏了等）       | 同上                                                                                                             |
+| 确认提示时选了 n / 按了 Ctrl+C           | 显示“Interrupted during: …”，重跑续上或 `--abort`                                                                |
+| 远端已有同名 tag，但 npm 上没有这个版本  | 拒绝发布（可能是 CI 正在发 / 发失败了 / 别人的发布）。看 `--status`，见 5.4                                      |
 
 #### publish 本身失败
 
 脚本会识别 npm 的错误类型分别处理：
 
-| npm 报错                                   | 处理                                                                                                                   |
-| ------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------- |
-| 需要 2FA 验证码（EOTP）                    | 终端里直接提示输入 OTP 并重试；非交互环境提示用 `--otp=` 重跑                                                          |
-| 超时 / 连接重置 / 429 限流 / 5xx           | **先查 npm 上是否其实已经发成功了**（请求可能已到达），没有才指数退避重试，最多 4 次                                   |
-| “cannot publish over previously published” | 等待 CDN 同步后再查一次：查到了 = 视为成功；查不到 = 这个版本号以前被 unpublish 过，永远不能再用，`--abort` 后换版本号 |
-| E401 / 登录失效                            | 提示 `npm login` 后重跑                                                                                                |
-| E403 无权限                                | 提示常见原因：不是该包/组织的维护者、账号要求 2FA 而 token 不支持、版本号曾被 unpublish                                |
-| E404 scope 不存在                          | 提示 scope 要用你自己的 npm 用户名或组织名                                                                             |
-| E402 / 包名与已有包太相似 / 包太大         | 分别给出对应提示                                                                                                       |
+| npm 报错                                            | 处理                                                                                                                   |
+| --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| 需要 2FA 验证码（EOTP）                             | 终端里直接提示输入 OTP 并重试；非交互环境提示用 `--otp=` 重跑                                                          |
+| 超时 / 连接重置 / 429 限流 / 5xx                    | **先查 npm 上是否其实已经发成功了**（请求可能已到达），没有才指数退避重试，最多 4 次                                   |
+| “cannot publish over previously published / staged” | 等待 CDN 同步后再查一次：查到了 = 视为成功；查不到 = 这个版本号以前被 unpublish 过，永远不能再用，`--abort` 后换版本号 |
+| E401 / 登录失效                                     | 提示 `npm login` 后重跑                                                                                                |
+| E403 无权限                                         | 提示常见原因：不是该包/组织的维护者、账号要求 2FA 而 token 不支持、版本号曾被 unpublish                                |
+| E404 scope 不存在                                   | 提示 scope 要用你自己的 npm 用户名或组织名                                                                             |
+| E402 / 包名与已有包太相似 / 包太大                  | 分别给出对应提示                                                                                                       |
 
 #### 发布之后失败（包已经在 npm 上）
 
@@ -247,7 +248,9 @@ npm unpublish @ropean/xxx@1.2.3                             # 仅 72 小时内�
   - `dependencies` —— 运行时需要，tsdown **不打包**它们（消费方安装时装）。
   - `peerDependencies` —— 由消费方提供（如 react、hono），同样不打包；可选的加 `peerDependenciesMeta`。
   - `devDependencies` —— 只在开发/构建时用；如果源码 import 了它，tsdown 会把它**打进** `dist`。
-  - `.npmrc` 已设置 `save-exact=true`，新增依赖默认锁定精确版本。
+  - `.npmrc` 已设置 `save-exact=true`，`devDependencies` 锁定精确版本。它对 `pnpm add` 加的 `dependencies` 和
+    `peerDependencies` 同样生效，但这两类会影响使用者，**必须手动改成范围**（如 `^1.2.3`、`^4.0.0 || ^5.0.0`），
+    否则 `pnpm check` 会报错。
 - **Node 版本**：`engines.node` 为 `>=22`，构建 target 为 `node22`；要调整时三处一起改：
   `package.json` engines、`tsdown.config.ts` target、`ci.yml` matrix（以及 `@types/node` 主版本）。
 
@@ -264,3 +267,4 @@ npm unpublish @ropean/xxx@1.2.3                             # 仅 72 小时内�
   然后 `pnpm check:exports` 验证。
 - **浏览器 / 边缘运行时**：把 `platform` 改为 `'neutral'` 或 `'browser'`，并避免使用 `node:*` 模块。
 - **monorepo**：`release.mjs` 支持 `--dir=packages/core` 或根 `package.json` 中 `"release": { "dir": "packages/core" }`。
+  子包没有自己的 README 时，发布时会临时使用根目录的 README。两个发布 workflow 只支持单包，monorepo 需自行调整。

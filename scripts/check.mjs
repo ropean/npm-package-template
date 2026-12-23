@@ -9,7 +9,7 @@
 
 import { spawn } from 'node:child_process';
 
-const CHECKS = ['lint', 'typecheck', 'format:check', 'test', 'build', 'check:exports'];
+const CHECKS = ['lint', 'typecheck', 'format:check', 'check:deps', 'test', 'build', 'check:exports'];
 const BAIL = process.argv.includes('--bail');
 
 const tty = process.stdout.isTTY;
