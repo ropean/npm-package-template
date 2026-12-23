@@ -121,8 +121,6 @@ try {
           'nodenext',
           '--skipLibCheck',
           'false',
-          '--types',
-          '',
           ...files,
         ],
         { cwd: app },
